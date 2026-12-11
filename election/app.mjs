@@ -1,5 +1,6 @@
-import { candidates, election, voterCount } from './data.mjs';
+import { ballotFromRows, election, sampleSetup } from './data.mjs';
 import { renderCommittee } from './committee.mjs';
+import { createElectionClock, DEFAULT_VOTING_MINUTES, INVITATION_MINUTES } from './timing.mjs';
 import { createVoterFlow } from './voter.mjs';
 
 const main = document.querySelector('#content');
@@ -8,8 +9,11 @@ const footer = document.querySelector('#site-footer');
 const notice = document.querySelector('#rehearsal-notice');
 const skipLink = document.querySelector('.skip-link');
 
-const routes = new Set(['home', 'candidates', 'rules', 'help', 'vote', 'results', 'committee']);
-const transitions = { upcoming: 'open', open: 'closed', closed: 'certified' };
+const routes = new Set(['home', 'candidates', 'rules', 'help', 'vote', 'results', 'live', 'committee']);
+const portalPath = new URL('./', import.meta.url).pathname;
+const livePath = `${portalPath}live/`;
+const chapterMark = `${portalPath}assets/chapter-mark.png`;
+const emptySetup = () => ({ voters: [], candidates: [], observers: [] });
 let language = document.documentElement.lang === 'bn' ? 'bn' : 'en';
 try {
   const preferred = sessionStorage.getItem('ncpda-election-language');
@@ -18,8 +22,14 @@ try {
   // The demo works when storage is disabled.
 }
 
-let status = 'open';
+let clock = createElectionClock();
+let isSuperAdmin = false;
+let setup = emptySetup();
+let invitations = [];
+let signedInVoter = null;
+let boundaryTimer;
 let tally = new Map();
+let acceptedCount = 0;
 let voter = newVoter();
 
 function t(en, bn) {
@@ -30,47 +40,167 @@ function localized(value) {
   return value[language];
 }
 
+function safeText(value) {
+  return String(value).replace(/[&<>"']/g, character => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  })[character]);
+}
+
 function route() {
   const requested = window.location.hash.slice(1);
-  return routes.has(requested) ? requested : 'home';
+  if (routes.has(requested)) return requested;
+  return window.location.pathname === livePath ? 'live' : 'home';
 }
 
 function show(next) {
   if (!routes.has(next)) return;
-  if (next === route()) render();
-  else window.location.hash = next;
+  if (next !== route()) {
+    window.history.pushState(null, '', pageHref(next));
+    render();
+    focusMain();
+  } else {
+    render();
+  }
+}
+
+function pageHref(next) {
+  return next === 'live' ? livePath : `${portalPath}#${next}`;
+}
+
+function getContests() {
+  return ballotFromRows(setup.candidates);
+}
+
+function nextInvitation() {
+  return invitations.find(({ username }) => !clock.isInvitationUsed(username));
 }
 
 function newVoter() {
   return createVoterFlow({
     show,
     t,
-    getStatus: () => status,
-    onAccepted(candidateId) {
-      if (status !== 'open' || !candidates.some(candidate => candidate.id === candidateId)) return;
-      tally.set(candidateId, (tally.get(candidateId) ?? 0) + 1);
-      render();
+    getStatus: () => clock.read().status,
+    getContests,
+    hasNextInvitation() {
+      const { observedAt, inviteExpiresAt } = clock.read();
+      return observedAt < inviteExpiresAt && Boolean(nextInvitation());
+    },
+    getInvitation() {
+      const invitation = nextInvitation();
+      return invitation ? { ...invitation, expiresAt: clock.read().inviteExpiresAt } : null;
+    },
+    redeemInvitation(username, password) {
+      if (!invitations.some(invitation => invitation.username === username && invitation.password === password)) return 'invalid';
+      const outcome = clock.redeemInvitation(username);
+      if (outcome === 'accepted') signedInVoter = username;
+      return outcome;
+    },
+    onAccepted(candidateIds) {
+      const contests = getContests();
+      if (signedInVoter === null || !Array.isArray(candidateIds) || candidateIds.length !== contests.length ||
+          !contests.every((contest, index) => contest.candidates.some(({ id }) => id === candidateIds[index])) ||
+          !clock.acceptBallot(signedInVoter)) return false;
+      candidateIds.forEach(id => tally.set(id, (tally.get(id) ?? 0) + 1));
+      signedInVoter = null;
+      acceptedCount += 1;
+      return true;
     },
   });
 }
 
 function getTally() {
-  return candidates.map(candidate => ({ ...candidate, votes: tally.get(candidate.id) ?? 0 }));
+  return getContests().flatMap(contest => contest.candidates.map(candidate => ({
+    ...candidate, position: contest.label, votes: tally.get(candidate.id) ?? 0,
+  })));
 }
 
-function resetDemo(next = 'open') {
-  status = next === 'upcoming' ? 'upcoming' : 'open';
+function canEditSetup() {
+  return isSuperAdmin && clock.read().status === 'upcoming';
+}
+
+function setRoster(kind, rows) {
+  if (!canEditSetup() || !['voters', 'candidates'].includes(kind)) return false;
+  setup = { ...setup, [kind]: rows };
+  render();
+  return true;
+}
+
+function setObservers(emails) {
+  if (!canEditSetup() || !Array.isArray(emails)) return false;
+  const normalized = emails.map(email => email.trim().toLowerCase());
+  if (normalized.length < 3 || normalized.length > 5 || new Set(normalized).size !== normalized.length ||
+      !normalized.every(email => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))) return false;
+  setup = { ...setup, observers: normalized };
+  render();
+  return true;
+}
+
+function loadSamples() {
+  if (!canEditSetup()) return;
+  setup = structuredClone(sampleSetup);
+  render();
+}
+
+function canStart() {
+  return canEditSetup() && setup.voters.length > 0 && setup.candidates.length > 0 && setup.observers.length >= 3;
+}
+
+function resetDemo() {
+  if (!isSuperAdmin) return;
+  clock = createElectionClock();
+  setup = emptySetup();
+  invitations = [];
+  signedInVoter = null;
   tally = new Map();
+  acceptedCount = 0;
   voter = newVoter();
   render();
   focusMain();
 }
 
-function setStatus(next) {
-  if (transitions[status] !== next) return;
-  status = next;
+function setSuperAdmin(active) {
+  isSuperAdmin = active === true;
   render();
   focusMain();
+}
+
+function setStatus(next, minutes) {
+  if (!isSuperAdmin) return;
+  if (next === 'open') {
+    if (!canStart() || !clock.start(minutes)) return;
+    invitations = setup.voters.map((_, index) => ({
+      username: index === 0 ? 'demo-voter' : `demo-voter-${index + 1}`,
+      password: window.crypto.getRandomValues(new Uint32Array(1))[0].toString(16).padStart(8, '0'),
+    }));
+  } else if (next === 'closed') {
+    if (!clock.end()) return;
+  } else if (next === 'certified') {
+    if (!clock.certify()) return;
+  } else {
+    return;
+  }
+  render();
+  focusMain();
+}
+
+function scheduleBoundary() {
+  window.clearTimeout(boundaryTimer);
+  const timing = clock.read();
+  if (timing.status !== 'open') return;
+  let next = timing.deadlineAt;
+  if (timing.inviteExpiresAt > timing.observedAt) next = Math.min(next, timing.inviteExpiresAt);
+  boundaryTimer = window.setTimeout(() => {
+    const current = clock.read();
+    const invitationExpired = current.observedAt >= current.inviteExpiresAt &&
+      route() === 'vote' && main.querySelector('.voter-credentials');
+    if (current.status === 'open' && !invitationExpired) {
+      scheduleBoundary();
+      return;
+    }
+    const moveFocus = main.contains(document.activeElement);
+    render();
+    if (moveFocus) (main.querySelector('.voter-heading') ?? main).focus({ preventScroll: true });
+  }, Math.min(next - timing.observedAt, 2_147_483_647));
 }
 
 function focusMain() {
@@ -86,7 +216,7 @@ function formatDate(value) {
 
 function formatTime(value) {
   return new Intl.DateTimeFormat(t('en-GB', 'bn-BD'), {
-    hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: election.timeZone,
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23', timeZone: election.timeZone,
   }).format(new Date(value));
 }
 
@@ -94,20 +224,20 @@ function number(value) {
   return new Intl.NumberFormat(t('en-GB', 'bn-BD')).format(value);
 }
 
-function statusLabel() {
+function statusLabel(status) {
   return {
-    upcoming: t('Voting opens soon', 'শিগগিরই ভোটগ্রহণ শুরু হবে'),
-    open: t('Voting open', 'ভোটগ্রহণ চলছে'),
-    closed: t('Voting closed', 'ভোটগ্রহণ শেষ'),
+    upcoming: t('Voting has not opened', 'ভোট এখনো শুরু হয়নি'),
+    open: t('Voting open', 'ভোট চলছে'),
+    closed: t('Voting closed', 'ভোট শেষ'),
     certified: t('Results published', 'ফলাফল প্রকাশিত'),
   }[status];
 }
 
 function renderChrome(current) {
   const navigation = [
-    ['home', t('Overview', 'সংক্ষিপ্ত বিবরণ')],
+    ['home', t('Home', 'শুরু')],
     ['candidates', t('Candidates', 'প্রার্থী')],
-    ['rules', t('Rules', 'নিয়মাবলি')],
+    ['live', t('Live count', 'ভোটের হিসাব')],
     ['help', t('Help', 'সহায়তা')],
   ];
   document.documentElement.lang = language;
@@ -117,14 +247,14 @@ function renderChrome(current) {
 
   header.innerHTML = `
     <div class="shell header-layout">
-      <a class="brand" href="#home" aria-label="${localized(election.chapter)}">
-        <img src="./assets/chapter-mark.png" width="48" height="48" alt="">
+      <a class="brand" href="${pageHref('home')}" aria-label="${localized(election.chapter)}">
+        <img src="${chapterMark}" width="48" height="48" alt="">
         <span><strong class="brand-wide">${localized(election.chapter)}</strong>
           <strong class="brand-short">${t('NCPDA Germany', 'এনসিপিডিএ জার্মানি')}</strong>
           <small>${t('Election portal', 'নির্বাচন পোর্টাল')}</small></span>
       </a>
       <nav class="site-nav" aria-label="${t('Main navigation', 'প্রধান নেভিগেশন')}">
-        ${navigation.map(([id, label]) => `<a href="#${id}"${current === id ? ' aria-current="page"' : ''}>${label}</a>`).join('')}
+        ${navigation.map(([id, label]) => `<a href="${pageHref(id)}"${current === id ? ' aria-current="page"' : ''}>${label}</a>`).join('')}
       </nav>
       <div class="language-switch" role="group" aria-label="${t('Language', 'ভাষা')}">
         <button type="button" lang="en" data-language="en" aria-pressed="${language === 'en'}">English</button>
@@ -145,85 +275,93 @@ function renderChrome(current) {
   });
   notice.innerHTML = `
     <div class="shell notice-content">
-      <p><strong>${t('Election rehearsal', 'নির্বাচনী মহড়া')}</strong>
-        <span>${t('Fictional candidates and sample ballots.', 'সব প্রার্থী ও ব্যালট নমুনা হিসেবে দেখানো হয়েছে।')}</span></p>
-      <a href="#committee"${current === 'committee' ? ' aria-current="page"' : ''}>
-        ${t('Committee workspace', 'কমিটির কর্মক্ষেত্র')} <span aria-hidden="true">→</span>
+      <p><strong>${t('Demo only', 'শুধু ডেমো')}</strong>
+        <span>${t('Use sample data. This site sends no email.', 'নমুনা তথ্য ব্যবহার করুন। এখান থেকে ইমেইল যায় না।')}</span></p>
+      <a href="${pageHref('committee')}"${current === 'committee' ? ' aria-current="page"' : ''}>
+        ${t('Admin & observers', 'অ্যাডমিন ও পর্যবেক্ষক')} <span aria-hidden="true">→</span>
       </a>
     </div>`;
   footer.innerHTML = `
     <div class="shell footer-layout">
-      <div class="footer-brand"><img src="./assets/chapter-mark.png" width="38" height="38" alt="">
+      <div class="footer-brand"><img src="${chapterMark}" width="38" height="38" alt="">
         <span>${localized(election.chapter)}</span></div>
       <a href="https://ncpdagermany.de/">${t('Main website', 'মূল ওয়েবসাইট')} <span aria-hidden="true">↗</span></a>
     </div>`;
 }
 
-function statusMark() {
-  return `<span class="status-mark status-${status}"><span aria-hidden="true"></span>${statusLabel()}</span>`;
+function statusMark(status) {
+  return `<span class="status-mark status-${status}"><span aria-hidden="true"></span>${statusLabel(status)}</span>`;
 }
 
 function calendarItem(label, date, isCurrent) {
   return `<li${isCurrent ? ' aria-current="step"' : ''}>
     <span class="calendar-dot" aria-hidden="true"></span>
     <div><strong>${label}</strong>
-      <time datetime="${date}">${formatDate(date)} <span aria-hidden="true">·</span> ${formatTime(date)}</time>
+      <time datetime="${new Date(date).toISOString()}">${formatDate(date)} <span aria-hidden="true">·</span> ${formatTime(date)}</time>
     </div>
   </li>`;
 }
 
 function home() {
-  const primary = status === 'certified'
-    ? ['results', t('View sample results', 'নমুনা ফলাফল দেখুন')]
-    : status === 'open'
-      ? ['vote', voter.isAccepted() ? t('View confirmation', 'নিশ্চিতকরণ দেখুন') : t('Try the demo ballot', 'নমুনা ব্যালটে ভোট দিন')]
-      : ['rules', t('View election rules', 'নির্বাচনের নিয়ম দেখুন')];
-  const description = {
-    upcoming: t('Read the rules, meet the candidates and check the voting window for this sample election.',
-      'এই নমুনা নির্বাচনের নিয়ম পড়ুন, প্রার্থীদের পরিচয় জানুন ও ভোটগ্রহণের সময় দেখুন।'),
-    open: t('Try an online ballot for chapter coordinator, from opening your demo invitation to confirming your vote.',
-      'চ্যাপ্টার সমন্বয়ক নির্বাচনের অনলাইন ব্যালট পরীক্ষা করুন। নমুনা আমন্ত্রণ খোলা থেকে ভোটের নিশ্চিতকরণ পর্যন্ত সব ধাপ দেখুন।'),
-    closed: t('Voting has ended. The committee is reviewing the rehearsal tally before publishing the result.',
-      'ভোটগ্রহণ শেষ। ফলাফল প্রকাশের আগে কমিটি মহড়ার ভোট গণনা পর্যালোচনা করছে।'),
-    certified: t('The committee has certified the rehearsal tally. View the sample results and the number of ballots counted.',
-      'কমিটি মহড়ার ভোট গণনা অনুমোদন করেছে। নমুনা ফলাফল ও গণনা করা ব্যালটের সংখ্যা দেখুন।'),
-  }[status];
-
+  const { status, startedAt, deadlineAt, endedAt, closeReason } = clock.read();
+  const content = {
+    upcoming: ['committee', t('Set up the demo', 'ডেমো সেটআপ করুন'),
+      t('Set up a sample election, try voting online and follow the count in this browser.',
+        'নমুনা নির্বাচন সেটআপ করুন, অনলাইনে ভোট দিন আর এই ব্রাউজারেই ভোটের হিসাব দেখুন।')],
+    open: ['vote', voter.isAccepted() ? t('View receipt', 'ভোটের রসিদ দেখুন') : t('Try voting', 'ভোট দিয়ে দেখুন'),
+      t('Open your sample invitation, choose a candidate for each position and submit your vote.',
+        'নমুনা আমন্ত্রণ খুলুন, প্রতি পদের জন্য একজনকে বেছে নিন আর ভোট জমা দিন।')],
+    closed: ['live', t('See the count', 'ভোটের হিসাব দেখুন'),
+      t('Voting has ended. The committee can check the tally and publish the result.',
+        'ভোট শেষ। এবার কমিটি হিসাব মিলিয়ে ফল প্রকাশ করতে পারবে।')],
+    certified: ['live', t('View results', 'ফল দেখুন'),
+      t('The sample results are ready. See the count for each position.',
+        'নমুনা ফল প্রকাশ হয়েছে। কোন পদে কে কত ভোট পেয়েছেন, দেখুন।')],
+  };
+  const [destination, label, description] = content[status];
   return `
     <div class="shell home-layout">
       <section class="hero" aria-labelledby="election-title">
         <div class="hero-copy">
-          ${statusMark()}
+          ${statusMark(status)}
           <h1 id="election-title">${localized(election.name)}</h1>
           <p>${description}</p>
-          <a class="button button-hero" href="#${primary[0]}">${primary[1]} <span aria-hidden="true">→</span></a>
+          <div class="hero-actions">
+            <a class="button button-hero" href="${pageHref(destination)}">${label} <span aria-hidden="true">→</span></a>
+            ${destination === 'live' ? '' : `<a class="hero-live-link" href="${livePath}">${t('Live count', 'ভোটের হিসাব')} <span aria-hidden="true">↗</span></a>`}
+          </div>
         </div>
         <section class="calendar-panel" aria-labelledby="calendar-title">
-          <h2 id="calendar-title">${t('Election calendar', 'নির্বাচনের সময়সূচি')}</h2>
+          <h2 id="calendar-title">${t('Voting window', 'ভোটের সময়')}</h2>
           <p class="calendar-zone">${t('Berlin time', 'বার্লিন সময়')}</p>
-          <ol class="calendar-list">
-            ${calendarItem(t('Nominations close', 'মনোনয়ন শেষ'), election.schedule.nominationsClose, false)}
-            ${calendarItem(t('Voting opens', 'ভোটগ্রহণ শুরু'), election.schedule.opens, status === 'upcoming')}
-            ${calendarItem(t('Voting closes', 'ভোটগ্রহণ শেষ'), election.schedule.closes, status === 'open')}
-          </ol>
+          ${startedAt === null ? `<div class="calendar-preview">
+            <p>${t('The super admin starts voting.', 'সুপার অ্যাডমিন ভোট চালু করবেন।')}</p>
+            <p>${t('Default duration', 'সাধারণত ভোট চলবে')} <strong>${number(DEFAULT_VOTING_MINUTES)} ${t('minutes', 'মিনিট')}</strong></p>
+          </div>` : `<ol class="calendar-list">
+            ${calendarItem(t('Voting opened', 'ভোট শুরু হয়েছে'), startedAt, false)}
+            ${calendarItem(t('Scheduled cutoff', 'ভোট শেষের সময়'), deadlineAt, status === 'open')}
+            ${endedAt === null ? '' : calendarItem(closeReason === 'manual'
+              ? t('Closed by the super admin', 'সুপার অ্যাডমিন ভোট বন্ধ করেছেন')
+              : t('Closed at the deadline', 'সময় শেষ হওয়ায় ভোট বন্ধ হয়েছে'), endedAt, false)}
+          </ol>`}
         </section>
       </section>
       <section class="home-resources" aria-labelledby="resources-title">
         <h2 id="resources-title">${t('Election information', 'নির্বাচনের তথ্য')}</h2>
         <div class="resource-grid">
-          ${resource('candidates', 'people', t('Meet the candidates', 'প্রার্থীদের পরিচয়'),
-            t('Read the sample candidate statements.', 'নমুনা প্রার্থীদের বক্তব্য পড়ুন।'))}
-          ${resource('rules', 'document', t('Read the election rules', 'নির্বাচনের নিয়ম দেখুন'),
-            t('Review the ballot and how the count is approved.', 'ব্যালট ও ভোট গণনা অনুমোদনের পদ্ধতি দেখুন।'))}
-          ${resource('help', 'help', t('Get voting help', 'ভোট দিতে সহায়তা নিন'),
-            t('Find answers about invitations and confirmation.', 'আমন্ত্রণ ও ভোটের নিশ্চিতকরণ সম্পর্কে জানুন।'))}
+          ${resource('candidates', 'people', t('Meet the candidates', 'প্রার্থীদের দেখুন'),
+            t('See who is running for each position.', 'কোন পদে কে প্রার্থী, দেখুন।'))}
+          ${resource('rules', 'document', t('Read the election rules', 'ভোটের নিয়ম পড়ুন'),
+            t('Check the voting time and who can see your choice.', 'ভোটের সময় আর আপনার পছন্দ কে দেখতে পাবেন, জেনে নিন।'))}
+          ${resource('help', 'help', t('Get voting help', 'ভোট দিতে সাহায্য লাগবে?'),
+            t('Find help with invitations and your receipt.', 'আমন্ত্রণ আর ভোট জমা নিয়ে সাধারণ প্রশ্নের উত্তর।'))}
         </div>
       </section>
     </div>`;
 }
 
 function resource(url, icon, title, copy) {
-  return `<a class="resource" href="#${url}">
+  return `<a class="resource" href="${pageHref(url)}">
     <span class="resource-icon icon-${icon}" aria-hidden="true">${icon === 'help' ? '?' : ''}</span>
     <div><h3>${title}</h3><p>${copy}</p></div>
     <span class="resource-arrow" aria-hidden="true">→</span>
@@ -231,44 +369,59 @@ function resource(url, icon, title, copy) {
 }
 
 function pageIntro(title, copy) {
-  return `<a class="back-link" href="#home"><span aria-hidden="true">←</span> ${t('Election home', 'নির্বাচনের মূল পাতা')}</a>
+  return `<a class="back-link" href="${pageHref('home')}"><span aria-hidden="true">←</span> ${t('Election home', 'শুরুর পাতায় ফিরুন')}</a>
     <header class="page-intro"><h1>${title}</h1><p>${copy}</p></header>`;
 }
 
-function candidatePage() {
-  return `<section class="shell interior">
-    ${pageIntro(t('Candidates', 'প্রার্থী'), t('Sample statements for the chapter coordinator election.',
-      'চ্যাপ্টার সমন্বয়ক নির্বাচনের নমুনা প্রার্থীদের বক্তব্য।'))}
-    <div class="candidate-grid">
-      ${candidates.map(candidate => `<article class="candidate-card">
-        <span aria-hidden="true" class="candidate-mark ${candidate.color}">${t(candidate.initials, localized(candidate.name).slice(-1))}</span>
-        <h2>${localized(candidate.name)}</h2>
-        <p class="candidate-statement">${localized(candidate.statement)}</p>
-        <p>${localized(candidate.detail)}</p>
-      </article>`).join('')}
+function contestCards(contests, showVotes) {
+  return contests.map(contest => `<section class="live-contest">
+    <h2>${safeText(localized(contest.label))}</h2>
+    <div class="live-cards">
+      ${contest.candidates.map(candidate => {
+        const votes = tally.get(candidate.id) ?? 0;
+        return `<article class="live-candidate">
+          <div class="live-candidate-box">${showVotes
+            ? `<strong>${number(votes)}</strong><span>${t(votes === 1 ? 'vote' : 'votes', 'ভোট')}</span>`
+            : `<span>${t('Candidate', 'প্রার্থী')}</span>`}</div>
+          <h3>${safeText(localized(candidate.name))}</h3>
+        </article>`;
+      }).join('')}
     </div>
-    ${status === 'open' ? `<a class="button button-primary interior-action" href="#vote">${t('Try the demo ballot', 'নমুনা ব্যালটে ভোট দিন')} <span aria-hidden="true">→</span></a>` : ''}
+  </section>`).join('');
+}
+
+function candidatePage() {
+  const contests = getContests();
+  const { status } = clock.read();
+  return `<section class="shell interior">
+    ${pageIntro(t('Candidates by position', 'কোন পদে কে প্রার্থী'), t('The demo shows each candidate with the same layout.',
+      'ডেমোতে সব প্রার্থীকে একইভাবে দেখানো হয়েছে।'))}
+    ${contests.length ? contestCards(contests, false)
+      : `<p class="inline-note">${t('Add the sample candidate list from the admin page.', 'অ্যাডমিন পাতা থেকে নমুনা প্রার্থী তালিকা যোগ করুন।')}</p>`}
+    ${status === 'open' ? `<a class="button button-primary interior-action" href="${pageHref('vote')}">${t('Try voting', 'ভোট দিয়ে দেখুন')} <span aria-hidden="true">→</span></a>` : ''}
   </section>`;
 }
 
 function rulesPage() {
   const sections = [
     [t('Who can vote', 'কারা ভোট দিতে পারবেন'), t(
-      'The rehearsal uses a fictional roll of eligible members. Use the sample invitation to try the ballot.',
-      'মহড়ায় যোগ্য সদস্যদের একটি কাল্পনিক তালিকা ব্যবহার করা হয়েছে। নমুনা আমন্ত্রণ দিয়ে ব্যালট পরীক্ষা করুন।')],
-    [t('How to vote', 'ভোট দেওয়ার পদ্ধতি'), t(
-      'Choose one candidate, review your choice, and submit your ballot. To try another ballot, refresh or reset the rehearsal.',
-      'একজন প্রার্থী বেছে নিয়ে আপনার পছন্দ যাচাই করুন, তারপর ব্যালট জমা দিন। পাতা রিফ্রেশ করলে বা মহড়া আবার শুরু করলে নতুন ব্যালট জমা দেওয়া যাবে।')],
-    [t('Count, review and publication', 'গণনা, পর্যালোচনা ও প্রকাশ'), t(
-      'The committee workspace shows the sample count after voting closes. A simulated review precedes certification and publication.',
-      'ভোটগ্রহণ শেষ হলে কমিটির কর্মক্ষেত্রে নমুনা গণনা দেখা যায়। মহড়ায় পর্যালোচনার পর ফলাফল অনুমোদন ও প্রকাশ করা হয়।')],
-    [t('Access problems and appeals', 'প্রবেশের সমস্যা ও আপিল'), t(
-      'A live election would have an online process for eligibility corrections and appeals. Here you can try the sample invitation and read the support guidance.',
-      'বাস্তব নির্বাচনে যোগ্যতা সংশোধন ও আপিলের জন্য অনলাইন প্রক্রিয়া থাকবে। এখানে নমুনা আমন্ত্রণ পরীক্ষা ও সহায়তার নির্দেশনা পড়তে পারবেন।')],
+      'Each person on the voter list gets one invitation and can cast one ballot. This demo uses sample voters.',
+      'তালিকায় থাকা প্রত্যেকে একটি আমন্ত্রণ পাবেন আর একবার ভোট দিতে পারবেন। এই ডেমোতে নমুনা ভোটার ব্যবহার করা হয়েছে।')],
+    [t('How to vote', 'যেভাবে ভোট দেবেন'), t(
+      'Choose one person per position, agree to the notice, then check your choices and submit. To try another sample vote in this tab, use the next invitation from your receipt.',
+      'প্রতি পদে একজনকে বেছে নিন। সম্মতি দিয়ে পছন্দগুলো মিলিয়ে ভোট জমা দিন। আরেকটি নমুনা ভোট দিতে রসিদের পাতা থেকে পরের আমন্ত্রণ ব্যবহার করুন।')],
+    [t('Voting and sign-in deadlines', 'ভোট দেওয়া ও লগইনের সময়'), t(
+      `Voting lasts ${DEFAULT_VOTING_MINUTES} minutes by default. The super admin can close it early. The invitation works once within ${INVITATION_MINUTES} minutes. Once signed in, you can vote until the polls close.`,
+      `সাধারণত ভোট চলবে ${number(DEFAULT_VOTING_MINUTES)} মিনিট। সুপার অ্যাডমিন চাইলে আগেই ভোট বন্ধ করতে পারবেন। আমন্ত্রণ দেওয়ার পর ${number(INVITATION_MINUTES)} মিনিটের মধ্যে একবার লগইন করা যাবে। লগইন হয়ে গেলে ভোট বন্ধ হওয়ার আগ পর্যন্ত ভোট দিতে পারবেন।`)],
+    [t('Who sees your choice', 'আপনার ভোট কে দেখতে পাবেন?'), t(
+      'In the planned election, only the super admin receives your name and choices by email. This demo sends no messages and keeps only sample totals in memory.',
+      'আসল নির্বাচনে আপনার নাম আর আপনি কাকে ভোট দেন, শুধু সুপার অ্যাডমিন ইমেইলে পাবেন। এই ডেমোতে ইমেইল যায় না। শুধু নমুনা ভোটের মোট হিসাব এই ট্যাবে থাকে।')],
+    [t('When results appear', 'ফল কখন দেখবেন?'), t(
+      'The live page shows the sample count. The count becomes final once the super admin checks and publishes it.',
+      'ভোটের হিসাব পাতায় ডেমোর ভোটের সংখ্যা দেখা যায়। সুপার অ্যাডমিন হিসাব মিলিয়ে প্রকাশ করলে সেটাই চূড়ান্ত ফল।')],
   ];
   return `<section class="shell interior">
-    ${pageIntro(t('Election rules', 'নির্বাচনের নিয়মাবলি'), t('The rules used for this online rehearsal.',
-      'এই অনলাইন মহড়ায় ব্যবহৃত নিয়মাবলি।'))}
+    ${pageIntro(t('Election rules', 'ভোটের নিয়ম'), t('What to expect in the online demo.', 'অনলাইন ডেমোতে কীভাবে ভোট দেবেন, দেখে নিন।'))}
     <div class="reading-list">
       ${sections.map(([title, copy]) => `<section><h2>${title}</h2><p>${copy}</p></section>`).join('')}
     </div>
@@ -277,57 +430,75 @@ function rulesPage() {
 
 function helpPage() {
   const items = [
-    [t('Where is my invitation?', 'আমার আমন্ত্রণপত্র কোথায়?'), t(
-      'Open the ballot page and choose “Use demo invitation”. The rehearsal does not ask for your name, email or membership number.',
-      'ব্যালটের পাতায় গিয়ে “নমুনা আমন্ত্রণ ব্যবহার করুন” বেছে নিন। মহড়ায় আপনার নাম, ইমেইল বা সদস্য নম্বর দিতে হয় না।')],
-    [t('How do I know my ballot was accepted?', 'আমার ব্যালট গৃহীত হয়েছে কি না কীভাবে জানব?'), t(
-      'Look for the ballot confirmation after submission. You can reopen it from the election homepage while this page stays open.',
-      'ব্যালট জমা দেওয়ার পর নিশ্চিতকরণ বার্তা দেখুন। এই পাতা খোলা থাকা অবস্থায় নির্বাচনের মূল পাতা থেকে তা আবার দেখতে পারবেন।')],
-    [t('How do I change language?', 'ভাষা কীভাবে পরিবর্তন করব?'), t(
-      'Choose English or বাংলা in the header at any step. The rehearsal keeps your current place and any selection you are reviewing.',
-      'যেকোনো ধাপে ওপর থেকে English বা বাংলা বেছে নিন। আপনি যে ধাপে আছেন এবং যে পছন্দ পর্যালোচনা করছেন, তা বদলাবে না।')],
-    [t('Can I test a different election stage?', 'নির্বাচনের অন্য ধাপ পরীক্ষা করা যাবে?'), t(
-      'Open the committee workspace to try setting up, closing or certifying the rehearsal. Refreshing the page resets the example.',
-      'প্রস্তুতি, ভোটগ্রহণ শেষ করা বা ফলাফল অনুমোদনের ধাপ পরীক্ষা করতে কমিটির কর্মক্ষেত্র খুলুন। পাতা রিফ্রেশ করলে মহড়া আবার শুরু হবে।')],
+    [t('Where is my invitation?', 'আমন্ত্রণ কোথায় পাব?'), t(
+      'Once voting opens, choose “Use demo invitation” on the voting page to fill in the sample username and password.',
+      'ভোট চালু হলে ভোটের পাতায় “নমুনা আমন্ত্রণ ব্যবহার করুন” চাপুন। নমুনা ইউজারনেম ও পাসওয়ার্ড নিজে থেকেই বসে যাবে।')],
+    [t('How do I know my vote went through?', 'আমার ভোট জমা হয়েছে কি না বুঝব কীভাবে?'), t(
+      'You will see a receipt after submitting. You can reopen it from the home page while this tab stays open.',
+      'ভোট জমা হলে রসিদ দেখাবে। এই ট্যাব খোলা থাকলে শুরুর পাতা থেকে রসিদটা আবার দেখতে পারবেন।')],
+    [t('How do I change language?', 'ভাষা কীভাবে বদলাব?'), t(
+      'Choose English or বাংলা in the header. Your current step and choices stay the same.',
+      'ওপর থেকে English বা বাংলা বেছে নিন। এতে আপনার পছন্দ বা ভোটের ধাপ বদলাবে না।')],
+    [t('Can I try the full process again?', 'পুরো ডেমো আবার চালাতে পারব?'), t(
+      'Open the admin page to restart the demo. Refreshing the page also resets it.',
+      'অ্যাডমিন পাতা থেকে ডেমো আবার শুরু করতে পারবেন। পাতা রিফ্রেশ করলেও ডেমো শুরু থেকে চালু হবে।')],
   ];
   return `<section class="shell interior">
-    ${pageIntro(t('Voting help', 'ভোট দিতে সহায়তা'), t('Answers for the online election rehearsal.', 'অনলাইন নির্বাচনী মহড়ার প্রশ্নের উত্তর।'))}
+    ${pageIntro(t('Voting help', 'ভোট দিতে সাহায্য'), t('Common questions about the demo.', 'ডেমো নিয়ে সাধারণ প্রশ্নের উত্তর।'))}
     <div class="faq-list">
       ${items.map(([question, answer]) => `<details><summary>${question}</summary><p>${answer}</p></details>`).join('')}
     </div>
   </section>`;
 }
 
-function resultsPage() {
-  if (status !== 'certified') {
+function livePage(resultsOnly = false) {
+  const { status, startedAt, deadlineAt, endedAt, closeReason } = clock.read();
+  const contests = getContests();
+  const total = setup.voters.length;
+  const showResults = status === 'certified';
+  if (resultsOnly && !showResults) {
     return `<section class="shell interior">
-      ${pageIntro(t('Election results', 'নির্বাচনের ফলাফল'), t('Results appear here after the committee certifies the rehearsal tally.',
-        'কমিটি মহড়ার ভোট গণনা অনুমোদন করার পর এখানে ফলাফল দেখা যাবে।'))}
-      <p class="inline-note">${t('The committee can certify the rehearsal after voting closes.', 'ভোটগ্রহণ শেষ হলে কমিটি মহড়ার ফল অনুমোদন করতে পারে।')}</p>
+      ${pageIntro(t('Election results', 'ভোটের ফল'), t(
+        'The final demo results appear here after the super admin checks and publishes them.',
+        'সুপার অ্যাডমিন হিসাব মিলিয়ে প্রকাশ করলে এখানে চূড়ান্ত ফল দেখা যাবে।'))}
+      <a class="button button-secondary" href="${livePath}">${t('See live count', 'ভোটের হিসাব দেখুন')}</a>
     </section>`;
   }
 
-  const rows = getTally();
   return `<section class="shell interior">
-    ${pageIntro(t('Certified sample results', 'অনুমোদিত নমুনা ফলাফল'), t('The totals below come from this browser’s rehearsal.',
-      'নিচে এই ব্রাউজারে দেওয়া নমুনা ভোটের হিসাব দেখা যাচ্ছে।'))}
-    <div class="results-card">
-      <h2>${localized(election.seat)}</h2>
-      <p>${t('Ballots counted', 'গণনা করা ব্যালট')} <strong>${number(ballotCount())}</strong>
-        <span aria-hidden="true">/</span> ${number(voterCount)} ${t('sample voters', 'নমুনা ভোটার')}</p>
-      <table class="results-table">
-        <thead><tr><th scope="col">${t('Candidate', 'প্রার্থী')}</th><th scope="col">${t('Votes', 'ভোট')}</th></tr></thead>
-        <tbody>${rows.map(candidate => `<tr><th scope="row">${localized(candidate.name)}</th><td>${number(candidate.votes)}</td></tr>`).join('')}</tbody>
-      </table>
+    ${pageIntro(showResults ? t('Final demo results', 'ডেমোর চূড়ান্ত ফল') : t('Live count', 'ভোটের হিসাব'),
+      t('Sample totals for this tab.', 'এই ট্যাবের নমুনা ভোটের হিসাব।'))}
+    <div class="live-layout">
+      <div class="live-contests">
+        ${contests.length ? contestCards(contests, status !== 'upcoming')
+          : `<p class="inline-note">${t('Candidate cards appear when the demo list is added.', 'নমুনা তালিকা যোগ করলে প্রার্থীদের দেখা যাবে।')}</p>`}
+      </div>
+      <aside class="live-summary" aria-labelledby="turnout-heading">
+        ${statusMark(status)}
+        <h2 id="turnout-heading">${t('Total turnout', 'মোট ভোট পড়েছে')}</h2>
+        <p class="turnout-count"><strong>${number(ballotCount())}</strong><span> / ${number(total)}</span></p>
+        ${total === 0 ? '' : `<meter min="0" max="${total}" value="${ballotCount()}" aria-label="${t('Turnout', 'মোট ভোট')}"></meter>`}
+        ${startedAt === null ? '' : `<ol class="calendar-list">
+          ${calendarItem(t('Voting started', 'ভোট শুরু'), startedAt, false)}
+          ${calendarItem(t('Scheduled cutoff', 'ভোট শেষের সময়'), deadlineAt, status === 'open')}
+          ${endedAt === null ? '' : calendarItem(closeReason === 'manual'
+            ? t('Closed by super admin', 'সুপার অ্যাডমিন ভোট বন্ধ করেছেন')
+            : t('Closed at the deadline', 'সময় শেষ হওয়ায় ভোট বন্ধ হয়েছে'), endedAt, false)}
+        </ol>`}
+        <p class="live-summary-note">${showResults
+          ? t('This demo result has been published.', 'ডেমোর ফল প্রকাশ হয়েছে।')
+          : t('These figures are from the demo. Final results appear after the count is checked.', 'এগুলো ডেমোর হিসাব। হিসাব মিলিয়ে চূড়ান্ত ফল প্রকাশ করা হবে।')}</p>
+      </aside>
     </div>
   </section>`;
 }
 
 function ballotCount() {
-  return Array.from(tally.values()).reduce((total, count) => total + count, 0);
+  return acceptedCount;
 }
 
 function render() {
+  scheduleBoundary();
   const current = route();
   renderChrome(current);
   if (current === 'vote') {
@@ -335,16 +506,35 @@ function render() {
     return;
   }
   if (current === 'committee') {
-    renderCommittee(main, { t, getStatus: () => status, setStatus, getDemoBallots: ballotCount, getTally, resetDemo });
+    renderCommittee(main, {
+      t, getStatus: () => clock.read().status, getTiming: () => clock.read(),
+      isSuperAdmin: () => isSuperAdmin, setSuperAdmin, setStatus, getDemoBallots: ballotCount, getTally, resetDemo,
+      getSetup: () => setup, setRoster, setObservers, loadSamples, canStart,
+    });
     return;
   }
-  const pages = { home, candidates: candidatePage, rules: rulesPage, help: helpPage, results: resultsPage };
+  const pages = { home, candidates: candidatePage, rules: rulesPage, help: helpPage, live: livePage,
+    results: () => livePage(true) };
   main.innerHTML = pages[current]();
 }
 
-window.addEventListener('hashchange', () => {
+function renderHistoryChange() {
   render();
   focusMain();
+}
+window.addEventListener('popstate', renderHistoryChange);
+window.addEventListener('hashchange', renderHistoryChange);
+document.addEventListener('click', event => {
+  if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey ||
+      !(event.target instanceof Element)) return;
+  const link = event.target.closest('a[href]');
+  if (!link || link.target || link.hasAttribute('download')) return;
+  const url = new URL(link.href);
+  if (url.origin !== window.location.origin) return;
+  const target = url.pathname === livePath && !url.hash ? 'live' : url.hash.slice(1);
+  if ((url.pathname !== portalPath && url.pathname !== livePath) || !routes.has(target)) return;
+  event.preventDefault();
+  show(target);
 });
 skipLink.addEventListener('click', event => {
   event.preventDefault();

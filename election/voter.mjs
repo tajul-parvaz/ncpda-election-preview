@@ -1,4 +1,5 @@
-import { candidates, election } from './data.mjs';
+import { election } from './data.mjs';
+import { INVITATION_MINUTES } from './timing.mjs';
 
 function node(tag, className = '', text) {
   const element = document.createElement(tag);
@@ -14,17 +15,21 @@ function action(label, className, handler) {
   return button;
 }
 
-export function createVoterFlow({ show, t, getStatus, onAccepted }) {
+export function createVoterFlow({
+  show, t, getStatus, getInvitation, redeemInvitation, getContests, onAccepted, hasNextInvitation,
+}) {
   const steps = ['invitation', 'ballot', 'review', 'accepted'];
   let step = 'invitation';
-  let selectedId = null;
+  const selections = new Map();
+  let acknowledged = false;
+  let submissionUnavailable = false;
 
   function progress() {
     const labels = [
       t('Invitation', 'আমন্ত্রণ'),
       t('Ballot', 'ব্যালট'),
-      t('Review', 'পর্যালোচনা'),
-      t('Confirmation', 'নিশ্চিতকরণ'),
+      t('Review', 'মিলিয়ে দেখুন'),
+      t('Confirmation', 'রসিদ'),
     ];
     const currentIndex = steps.indexOf(step);
     const list = node('ol', 'voter-progress');
@@ -45,7 +50,7 @@ export function createVoterFlow({ show, t, getStatus, onAccepted }) {
     const titleElement = node('h1', 'voter-heading', title);
     titleElement.tabIndex = -1;
     card.append(
-      node('p', 'voter-kicker', t('Voting rehearsal', 'ভোটের মহড়া')),
+      node('p', 'voter-kicker', t('Voting rehearsal', 'ভোটের ডেমো')),
       titleElement,
       node('p', 'voter-copy', copy),
     );
@@ -53,11 +58,11 @@ export function createVoterFlow({ show, t, getStatus, onAccepted }) {
   }
 
   function backToHome() {
-    return action(t('Election home', 'নির্বাচনের মূল পাতা'), 'button button-secondary', () => show('home'));
+    return action(t('Election home', 'শুরুর পাতা'), 'button button-secondary', () => show('home'));
   }
 
   function openHelp() {
-    return action(t('Get help', 'সহায়তা নিন'), 'text-link', () => show('help'));
+    return action(t('Get help', 'সাহায্য নিন'), 'text-link', () => show('help'));
   }
 
   function focusStep(container) {
@@ -71,118 +76,263 @@ export function createVoterFlow({ show, t, getStatus, onAccepted }) {
     focusStep(container);
   }
 
-  function renderInvitation(card, container) {
-    heading(card, t('Open your demo invitation', 'নমুনা আমন্ত্রণ খুলুন'),
-      t('Use the sample invitation to try the ballot as an eligible member in this rehearsal.',
-        'এই মহড়ায় একজন যোগ্য সদস্য হিসেবে ব্যালটটি পরীক্ষা করতে নমুনা আমন্ত্রণ ব্যবহার করুন।'));
-    const actions = node('div', 'voter-actions');
-    actions.append(
-      action(t('Use demo invitation', 'নমুনা আমন্ত্রণ ব্যবহার করুন'), 'button button-primary',
-        () => changeStep('ballot', container)),
-      openHelp(),
-    );
-    card.append(actions);
+  function invitationField(name, type, label) {
+    const field = node('label', 'voter-field');
+    const input = node('input');
+    input.name = name;
+    input.type = type;
+    input.required = true;
+    input.autocomplete = 'off';
+    input.spellcheck = false;
+    field.append(node('span', '', label), input);
+    return { field, input };
   }
 
-  function renderBallot(card, container) {
-    heading(card, t('Mark your ballot', 'ব্যালটে আপনার পছন্দ চিহ্নিত করুন'),
-      t('Choose one candidate. You can review your selection before submitting.',
-        'একজন প্রার্থী বেছে নিন। জমা দেওয়ার আগে আপনার পছন্দ যাচাই করতে পারবেন।'));
+  function renderInvitation(card, container) {
+    const invitation = getInvitation();
+    const minutes = new Intl.NumberFormat(t('en-GB', 'bn-BD')).format(INVITATION_MINUTES);
+    if (!invitation || Date.now() >= invitation.expiresAt) {
+      heading(card,
+        invitation
+          ? t('Invitation expired', 'আমন্ত্রণের মেয়াদ শেষ')
+          : t('Invitation pending', 'আমন্ত্রণ এখনো দেওয়া হয়নি'),
+        invitation
+          ? t(`Demo credentials can be used within ${minutes} minutes of issue.`,
+            `নমুনা ব্যবহারকারীর নাম ও পাসওয়ার্ড দেওয়ার পর ${minutes} মিনিটের মধ্যে ব্যবহার করা যায়।`)
+          : t('Open the committee workspace to issue a demo invitation.',
+            'নমুনা আমন্ত্রণ পেতে অ্যাডমিন পাতা খুলুন।'));
+      const actions = node('div', 'voter-actions');
+      actions.append(backToHome(), openHelp());
+      card.append(actions);
+      return;
+    }
+
+    heading(card, t('Open your demo invitation', 'নমুনা আমন্ত্রণ খুলুন'),
+      t(`Enter the one-time username and password from your sample invitation. The credentials are valid for ${minutes} minutes.`,
+        `নমুনা আমন্ত্রণে দেওয়া ব্যবহারকারীর নাম ও পাসওয়ার্ড লিখুন। এগুলো ${minutes} মিনিটের মধ্যে একবার ব্যবহার করা যায়।`));
+
+    const expiresAt = new Date(invitation.expiresAt);
+    const deadline = node('p', 'voter-invitation-meta');
+    const time = node('time', '', new Intl.DateTimeFormat(t('en-GB', 'bn-BD'), {
+      dateStyle: 'medium', timeStyle: 'medium', hourCycle: 'h23', timeZone: election.timeZone,
+    }).format(expiresAt));
+    time.dateTime = expiresAt.toISOString();
+    deadline.append(t('Invitation expires ', 'এই আমন্ত্রণ দিয়ে লগইন করা যাবে '), time,
+      t(' (Berlin time).', ' পর্যন্ত (বার্লিন সময়)।'));
 
     const form = node('form', 'voter-form');
-    const options = node('fieldset', 'voter-options');
-    options.append(node('legend', '', t(election.seat.en, election.seat.bn)));
+    form.autocomplete = 'off';
+    const username = invitationField('username', 'text', t('Username', 'ব্যবহারকারীর নাম'));
+    const password = invitationField('password', 'password', t('Password', 'পাসওয়ার্ড'));
+    const credentials = node('div', 'voter-credentials');
+    credentials.append(username.field, password.field);
+    const error = node('p', 'voter-error');
+    error.setAttribute('role', 'alert');
+    error.hidden = true;
 
-    const review = node('button', 'button button-primary', t('Review ballot', 'ব্যালট যাচাই করুন'));
-    review.type = 'submit';
-    review.disabled = selectedId === null;
-
-    for (const candidate of candidates) {
-      const option = node('label', 'voter-option');
-      const radio = node('input');
-      radio.type = 'radio';
-      radio.name = 'candidate';
-      radio.value = candidate.id;
-      radio.required = true;
-      radio.checked = selectedId === candidate.id;
-      radio.addEventListener('change', () => {
-        selectedId = candidate.id;
-        review.disabled = false;
-      });
-
-      const copy = node('span', 'voter-option-copy');
-      copy.append(
-        node('span', 'voter-option-name', t(candidate.name.en, candidate.name.bn)),
-        node('span', 'voter-option-detail', t(candidate.statement.en, candidate.statement.bn)),
-      );
-      option.append(radio, copy);
-      options.append(option);
-    }
+    const signIn = node('button', 'button button-primary', t('Sign in', 'সাইন ইন করুন'));
+    signIn.type = 'submit';
+    const fill = action(t('Use demo invitation', 'নমুনা আমন্ত্রণ ব্যবহার করুন'), 'button button-secondary', () => {
+      if (Date.now() >= invitation.expiresAt || getStatus() !== 'open') {
+        render(container);
+        focusStep(container);
+        return;
+      }
+      username.input.value = invitation.username;
+      password.input.value = invitation.password;
+      error.hidden = true;
+      signIn.focus();
+    });
 
     form.addEventListener('submit', event => {
       event.preventDefault();
-      if (candidates.some(candidate => candidate.id === selectedId)) changeStep('review', container);
+      if (step !== 'invitation' || !form.isConnected) return;
+      const result = redeemInvitation(username.input.value.trim(), password.input.value);
+      if (result === 'accepted') {
+        username.input.value = '';
+        password.input.value = '';
+        changeStep('ballot', container);
+        return;
+      }
+      if (result === 'closed') {
+        render(container);
+        focusStep(container);
+        return;
+      }
+
+      password.input.value = '';
+      error.textContent = {
+        invalid: t('The username or password is incorrect.', 'ব্যবহারকারীর নাম অথবা পাসওয়ার্ড সঠিক নয়।'),
+        expired: t('This invitation has expired.', 'এই আমন্ত্রণের মেয়াদ শেষ হয়েছে।'),
+        used: t('This invitation has already been used.', 'এই আমন্ত্রণ ইতিমধ্যে ব্যবহার করা হয়েছে।'),
+      }[result];
+      error.hidden = false;
+      if (result === 'invalid') password.input.focus();
+      else {
+        signIn.disabled = true;
+        fill.disabled = true;
+      }
+    });
+
+    const actions = node('div', 'voter-actions');
+    actions.append(signIn, fill, openHelp());
+    form.append(credentials, error, actions);
+    card.append(deadline, form);
+  }
+
+  function chosenCandidates(contests) {
+    if (!acknowledged || contests.length === 0) return null;
+    const choices = contests.map(contest =>
+      contest.candidates.find(candidate => candidate.id === selections.get(contest.id)));
+    return choices.every(Boolean) ? choices : null;
+  }
+
+  function disclosure() {
+    const note = node('p', 'voter-privacy-note',
+      t('In the intended election, only the super admin receives your name and voting choices by email. This rehearsal sends no email.',
+        'আসল নির্বাচনে আপনি কাকে ভোট দেন, তা আপনার নামসহ শুধু সুপার অ্যাডমিনের ইমেইলে যাবে। এই ডেমো থেকে কোনো ইমেইল যায় না।'));
+    note.id = 'voter-disclosure';
+    return note;
+  }
+
+  function renderBallot(card, container, contests) {
+    heading(card, t('Mark your ballot', 'কাকে ভোট দেবেন বেছে নিন'),
+      t('Choose one candidate for each position. You can review all of your choices before submitting.',
+        'প্রতি পদে একজনকে বেছে নিন। ভোট দেওয়ার আগে সব পছন্দ মিলিয়ে নিতে পারবেন।'));
+
+    const form = node('form', 'voter-form');
+    const groups = node('div', 'voter-contests');
+    const review = node('button', 'button button-primary', t('Review ballot', 'পছন্দ মিলিয়ে নিন'));
+    review.type = 'submit';
+    const updateReview = () => { review.disabled = chosenCandidates(contests) === null; };
+
+    contests.forEach((contest, index) => {
+      const options = node('fieldset', 'voter-options');
+      options.append(node('legend', '', t(contest.label.en, contest.label.bn)));
+      for (const candidate of contest.candidates) {
+        const option = node('label', 'voter-option voter-option-rectangle');
+        const radio = node('input');
+        radio.type = 'radio';
+        radio.name = `contest-${index}`;
+        radio.value = candidate.id;
+        radio.required = true;
+        radio.checked = selections.get(contest.id) === candidate.id;
+        radio.addEventListener('change', () => {
+          selections.set(contest.id, candidate.id);
+          updateReview();
+        });
+        option.append(radio, node('span', 'voter-option-name', t(candidate.name.en, candidate.name.bn)));
+        options.append(option);
+      }
+      groups.append(options);
+    });
+
+    const acknowledgement = node('label', 'voter-acknowledgement');
+    const checkbox = node('input', 'voter-acknowledge');
+    checkbox.type = 'checkbox';
+    checkbox.name = 'acknowledge-identified-ballot';
+    checkbox.required = true;
+    checkbox.checked = acknowledged;
+    checkbox.setAttribute('aria-describedby', 'voter-disclosure');
+    checkbox.addEventListener('change', () => {
+      acknowledged = checkbox.checked;
+      updateReview();
+    });
+    acknowledgement.append(checkbox, node('span', '',
+      t('I agree that only the super admin would receive my name and voting choices.',
+        'আমি রাজি। আমার নাম আর আমি কাকে ভোট দিচ্ছি, শুধু সুপার অ্যাডমিন জানবেন।')));
+    updateReview();
+
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      if (step === 'ballot' && form.isConnected && chosenCandidates(contests)) changeStep('review', container);
     });
 
     const actions = node('div', 'voter-actions');
     actions.append(review, openHelp());
-    form.append(options, actions);
+    form.append(disclosure(), groups, acknowledgement, actions);
     card.append(form);
   }
 
-  function renderReview(card, container) {
-    heading(card, t('Review your selection', 'আপনার পছন্দ যাচাই করুন'),
-      t('Check your selection and submit your demo ballot when you are ready.',
-        'আপনার পছন্দ যাচাই করুন। প্রস্তুত হলে নমুনা ব্যালট জমা দিন।'));
-    const selected = candidates.find(candidate => candidate.id === selectedId);
+  function renderReview(card, container, contests) {
+    heading(card, t('Review your selection', 'পছন্দ মিলিয়ে নিন'),
+      t('Check the candidate you selected for each position before submitting your demo ballot.',
+        'ভোট জমা দেওয়ার আগে প্রতি পদের জন্য কাকে বেছে নিয়েছেন, দেখে নিন।'));
+    const selected = chosenCandidates(contests);
     const summary = node('dl', 'voter-review');
-    summary.append(
-      node('dt', '', t(election.seat.en, election.seat.bn)),
-      node('dd', '', t(selected.name.en, selected.name.bn)),
-    );
+    contests.forEach((contest, index) => {
+      const row = node('div', 'voter-review-row');
+      const candidate = selected[index];
+      row.append(
+        node('dt', '', t(contest.label.en, contest.label.bn)),
+        node('dd', '', t(candidate.name.en, candidate.name.bn)),
+      );
+      summary.append(row);
+    });
     const actions = node('div', 'voter-actions');
-    const cast = action(t('Cast demo ballot', 'নমুনা ব্যালট জমা দিন'), 'button button-primary', () => {
-      if (step !== 'review') return;
-      if (getStatus() !== 'open') {
+    const cast = action(t('Cast demo ballot', 'নমুনা ভোট জমা দিন'), 'button button-primary', () => {
+      if (step !== 'review' || !cast.isConnected) return;
+      const currentStatus = getStatus();
+      const currentSelection = currentStatus === 'open' ? chosenCandidates(getContests()) : null;
+      if (currentStatus === 'open' && !currentSelection) {
+        changeStep('ballot', container);
+        return;
+      }
+      if (currentStatus !== 'open' || !onAccepted(currentSelection.map(candidate => candidate.id))) {
+        submissionUnavailable = true;
         render(container);
-        container.querySelector('.voter-heading')?.focus();
+        focusStep(container);
         return;
       }
 
-      selectedId = null;
-      step = 'accepted';
-      onAccepted(selected.id);
-      if (container.isConnected) {
-        if (!container.querySelector('.voter-receipt')) render(container);
-        focusStep(container);
-      }
+      selections.clear();
+      acknowledged = false;
+      changeStep('accepted', container);
     });
     actions.append(
       cast,
       action(t('Edit selection', 'পছন্দ পরিবর্তন করুন'), 'button button-secondary',
         () => changeStep('ballot', container)),
     );
-    card.append(summary, actions);
+    card.append(summary, disclosure(), actions);
   }
 
-  function renderReceipt(card) {
+  function renderReceipt(card, container, status) {
     card.classList.add('voter-receipt');
-    heading(card, t('Your demo ballot was accepted', 'আপনার নমুনা ব্যালট গৃহীত হয়েছে'),
-      t('You have completed the voting rehearsal. This confirmation keeps your selection private.',
-        'আপনি ভোটের মহড়া সম্পন্ন করেছেন। এই নিশ্চিতকরণে আপনার পছন্দ গোপন থাকে।'));
+    heading(card, t('Your demo ballot was accepted', 'আপনার ভোট জমা হয়েছে'),
+      t('You have completed the voting rehearsal. The receipt confirms submission.',
+        'ডেমোতে আপনার ভোট গোনা হয়েছে।'));
     const actions = node('div', 'voter-actions');
+    if (status === 'open' && hasNextInvitation?.()) {
+      actions.append(action(t('Vote with next demo invitation', 'পরের নমুনা আমন্ত্রণে ভোট দিন'),
+        'button button-primary', () => changeStep('invitation', container)));
+    }
     actions.append(backToHome(), openHelp());
     card.append(actions);
   }
 
   function renderUnavailable(card, status) {
-    heading(card,
-      status === 'upcoming'
-        ? t('Voting has not opened', 'ভোটগ্রহণ এখনো শুরু হয়নি')
-        : t('Voting has closed', 'ভোটগ্রহণ শেষ হয়েছে'),
-      status === 'upcoming'
-        ? t('Check the election schedule for the voting window.', 'ভোটগ্রহণের সময় জানতে নির্বাচনের সময়সূচি দেখুন।')
-        : t('Return to the election home for the latest announcement.', 'সর্বশেষ ঘোষণা দেখতে নির্বাচনের মূল পাতায় ফিরুন।'));
+    const messages = {
+      upcoming: [
+        t('Voting has not opened', 'ভোট এখনো শুরু হয়নি'),
+        t('Check the election schedule for the voting window.', 'ভোটের সময় জানতে ভোটের সময় দেখুন।'),
+      ],
+      closed: [
+        t('Voting has closed', 'ভোট শেষ হয়েছে'),
+        t('Return to the election home for the latest announcement.', 'সর্বশেষ খবর দেখতে শুরুর পাতায় ফিরুন।'),
+      ],
+      unavailable: [
+        t('Ballot unavailable', 'এখন ভোট দেওয়া যাচ্ছে না'),
+        t('Your submission was declined. Check the latest election status or get help.',
+          'আপনার ভোট জমা হয়নি। ভোট খোলা আছে কি না দেখুন বা সাহায্য নিন।'),
+      ],
+      empty: [
+        t('Ballot unavailable', 'এখন ভোট দেওয়া যাচ্ছে না'),
+        t('Election positions and candidates are still being prepared.',
+          'পদ আর প্রার্থীর তালিকা এখনো তৈরি হয়নি।'),
+      ],
+    };
+    heading(card, ...(messages[status] ?? messages.closed));
     const actions = node('div', 'voter-actions');
     actions.append(backToHome(), openHelp());
     card.append(actions);
@@ -190,16 +340,21 @@ export function createVoterFlow({ show, t, getStatus, onAccepted }) {
 
   function render(container) {
     const status = getStatus();
+    const contests = status === 'open' && (step === 'ballot' || step === 'review') ? getContests() : [];
+    if (step === 'review' && status === 'open' && !chosenCandidates(contests)) step = 'ballot';
     const flow = node('section', 'voter-flow');
     flow.dataset.voterStage = step;
     const card = node('section', 'voter-card');
 
     if (step === 'accepted' || status === 'open') flow.append(progress());
-    if (step === 'accepted') renderReceipt(card);
+    if (step === 'accepted') renderReceipt(card, container, status);
     else if (status !== 'open') renderUnavailable(card, status);
-    else if (step === 'review') renderReview(card, container);
-    else if (step === 'ballot') renderBallot(card, container);
-    else renderInvitation(card, container);
+    else if (submissionUnavailable) renderUnavailable(card, 'unavailable');
+    else if (step === 'review') renderReview(card, container, contests);
+    else if (step === 'ballot') {
+      if (contests.length && contests.every(contest => contest.candidates.length)) renderBallot(card, container, contests);
+      else renderUnavailable(card, 'empty');
+    } else renderInvitation(card, container);
 
     flow.append(card);
     container.replaceChildren(flow);
